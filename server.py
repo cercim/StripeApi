@@ -26,6 +26,8 @@ Run:
   python3 server.py
 """
 
+import asyncio
+import concurrent.futures
 import os
 import traceback
 import urllib.parse
@@ -40,13 +42,29 @@ from fastapi.responses import JSONResponse
 from api import check_card, _parse_card, _format_proxy
 
 # ── Config ────────────────────────────────────────────────────────────────────
-PORT      = int(os.getenv("PORT", 8000))
-HOST      = os.getenv("HOST", "0.0.0.0")
-LOG_LEVEL = os.getenv("LOG_LEVEL", "info")
-WORKERS   = int(os.getenv("WORKERS", 350))
-# absolute path so every forked worker finds the same file
-_BASE     = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE  = os.getenv("LOG_FILE", os.path.join(_BASE, "logs", "gate.log"))
+PORT        = int(os.getenv("PORT", 8000))
+HOST        = os.getenv("HOST", "0.0.0.0")
+LOG_LEVEL   = os.getenv("LOG_LEVEL", "info")
+# WORKERS must stay 1 — check_card_sync is blocking (curl_cffi).
+# Concurrency is handled by CONCURRENCY threads in the executor pool, not
+# by spawning multiple OS processes (which would OOM any VPS at 350 workers).
+WORKERS     = 1
+CONCURRENCY = int(os.getenv("CONCURRENCY", 400))
+# absolute path so the single worker finds the log file correctly
+_BASE       = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE    = os.getenv("LOG_FILE", os.path.join(_BASE, "logs", "gate.log"))
+
+# ── Thread pool — sized to CONCURRENCY so run_in_executor never stalls ────────
+# curl_cffi is blocking I/O; each concurrent check occupies one thread.
+# With 1 uvicorn worker and asyncio, the event loop dispatches up to
+# CONCURRENCY simultaneous checks into this pool without blocking.
+_executor = concurrent.futures.ThreadPoolExecutor(
+    max_workers=CONCURRENCY,
+    thread_name_prefix="gate-worker",
+)
+
+# ── Semaphore — hard cap on simultaneous gate flows ───────────────────────────
+_semaphore = asyncio.Semaphore(CONCURRENCY)
 
 # ── Logger setup ──────────────────────────────────────────────────────────────
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -83,9 +101,17 @@ _ICONS = {
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    log.info("Gate API started — workers=%s  port=%s  log=%s", WORKERS, PORT, LOG_FILE)
+    # Register our sized thread pool as the event loop's default executor so
+    # api.py's run_in_executor(None, ...) picks it up automatically.
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(_executor)
+    log.info(
+        "Gate API started — port=%s  concurrency=%s  threads=%s  log=%s",
+        PORT, CONCURRENCY, CONCURRENCY, LOG_FILE,
+    )
     yield
     log.info("Gate API shutting down")
+    _executor.shutdown(wait=False)
 
 # ── App ───────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Gate API", docs_url=None, redoc_url=None,
@@ -155,12 +181,13 @@ async def stripe_check(request: Request):
     log.info("%-15s | %-10s | %s | proxy=%s",
              client_ip, "CHECKING", full_card, proxy_url or "none")
 
-    # ── run check ─────────────────────────────────────────────────────────────
+    # ── run check (semaphore caps simultaneous gate flows at CONCURRENCY) ────
     try:
-        result = await check_card(
-            cc, mm, yy, cvv,
-            user_proxies=[{"raw": proxy_url}] if proxy_url else None,
-        )
+        async with _semaphore:
+            result = await check_card(
+                cc, mm, yy, cvv,
+                user_proxies=[{"raw": proxy_url}] if proxy_url else None,
+            )
     except Exception as exc:
         log.error("%-15s | 💀 EXCEPTION | %s | %s", client_ip, full_card, exc)
         log.debug("TRACEBACK:\n%s", traceback.format_exc())
@@ -198,13 +225,14 @@ async def stripe_check(request: Request):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    log.info("Booting — http://%s:%s  workers=%s", HOST, PORT, WORKERS)
+    log.info("Booting — http://%s:%s  concurrency=%s", HOST, PORT, CONCURRENCY)
     uvicorn.run(
         "server:app",
         host=HOST,
         port=PORT,
-        workers=WORKERS,
+        workers=1,          # single worker — concurrency via thread pool + semaphore
+        loop="uvloop",
         log_level=LOG_LEVEL,
-        access_log=False,   # we handle our own access log above
+        access_log=False,
         reload=False,
     )

@@ -579,9 +579,8 @@ def check_card_sync(cc, mm, yy, cvv, proxy_url=None):
 
     if stripe_status in ("requires_action", "requires_source_action") or \
        "authentication" in msg.lower():
-        real_msg = stripe_status or msg
-        return {"status": "3ds", "message": real_msg,
-                "reason": reason, "time": elapsed()}
+        return {"status": "3ds", "message": "3DS Required",
+                "reason": "", "time": elapsed()}
 
     if code == "card_declined":
         label = dc or msg or "card_declined"
@@ -614,14 +613,11 @@ async def check_card(cc, mm, yy, cvv, user_proxies=None, **_):
     if user_proxies:
         src = user_proxies if isinstance(user_proxies, list) else [user_proxies]
         if src:
-            raw     = src[0]
-            raw_str = (
-                (raw.get("url") or raw.get("raw")) if isinstance(raw, dict)
-                else str(raw)
-            )
-            # _format_proxy is idempotent — safe to call whether the string is
-            # already normalised (http://user:pass@host:port) or still raw
-            proxy_url = _format_proxy(raw_str) if raw_str else None
+            raw = src[0]
+            if isinstance(raw, dict):
+                proxy_url = raw.get("url") or raw.get("raw")
+            elif raw:
+                proxy_url = _format_proxy(str(raw))
 
     loop = asyncio.get_running_loop()
     try:
