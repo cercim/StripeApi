@@ -296,7 +296,28 @@ def _browser_headers(fp, extra=None):
 
 # ── Core sync checker ─────────────────────────────────────────────────────────
 
+# curl error codes that benefit from a fresh TLS fingerprint on retry
+_RETRYABLE_CURL_ERRS = (
+    "curl: (35)",   # SSL_connect / BoringSSL handshake rejected
+    "curl: (28)",   # connection timed out
+    "curl: (56)",   # recv failure (connection reset mid-stream)
+    "curl: (52)",   # empty reply from server
+    "SSL_connect",  # occasionally appears without the curl code prefix
+)
+
 def check_card_sync(cc, mm, yy, cvv, proxy_url=None):
+    """Thin wrapper — runs _check_once up to 2 times on retryable curl errors."""
+    result = _check_once(cc, mm, yy, cvv, proxy_url)
+    if result.get("status") == "error":
+        msg = result.get("message", "")
+        if any(tag in msg for tag in _RETRYABLE_CURL_ERRS):
+            # Fresh _FP() picks a different impersonate profile → different
+            # BoringSSL ClientHello → avoids the fingerprint that was rejected.
+            result = _check_once(cc, mm, yy, cvv, proxy_url)
+    return result
+
+
+def _check_once(cc, mm, yy, cvv, proxy_url=None):
     """
     *intent: stitch three protocols into one verdict — every step must land
      or the chain collapses and we return error without touching Stripe.
